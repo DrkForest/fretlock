@@ -42,7 +42,12 @@ class AudioEngineTest {
                 }
                 fake
             },
-            detectorFactory = { sampleRate -> PitchDetector(sampleRate = sampleRate) },
+            detectorFactory = { config ->
+                PitchDetector(
+                    sampleRate = config.sampleRate,
+                    rmsThreshold = 0.0,
+                )
+            },
             dispatcher = Dispatchers.Unconfined,
         )
 
@@ -80,7 +85,12 @@ class AudioEngineTest {
                 }
                 fake
             },
-            detectorFactory = { sampleRate -> PitchDetector(sampleRate = sampleRate) },
+            detectorFactory = { config ->
+                PitchDetector(
+                    sampleRate = config.sampleRate,
+                    rmsThreshold = 0.0,
+                )
+            },
             dispatcher = Dispatchers.Unconfined,
         )
 
@@ -104,6 +114,114 @@ class AudioEngineTest {
     }
 
     @Test
+    fun silentUnprocessedFallsBackToMicAndEmitsPitch() {
+        val attempts = mutableListOf<AudioConfig>()
+        val unprocessedConfig = AudioConfig(AudioSourceKind.UNPROCESSED, 44100)
+        val micConfig = AudioConfig(AudioSourceKind.MIC, 44100)
+        val unprocessed = FakeRecorder(
+            config = unprocessedConfig,
+            frames = List(UNPROCESSED_PROBE_FRAMES) {
+                ShortArray(PitchDetector.BUFFER_SIZE)
+            },
+        )
+        val mic = FakeRecorder(
+            config = micConfig,
+            frames = listOf(pcmSine(440.0, 44100)),
+        )
+        val engine = AudioEngine(
+            recorderOpener = PcmRecorderOpener { config ->
+                attempts += config
+                when (config) {
+                    unprocessedConfig -> unprocessed
+                    micConfig -> mic
+                    else -> error("unexpected config $config")
+                }
+            },
+            detectorFactory = { config ->
+                PitchDetector(
+                    sampleRate = config.sampleRate,
+                    rmsThreshold = 0.0,
+                )
+            },
+            dispatcher = Dispatchers.Unconfined,
+        )
+
+        engine.start()
+
+        assertEquals(listOf(unprocessedConfig, micConfig), attempts)
+        assertTrue(unprocessed.stopped)
+        assertTrue(unprocessed.released)
+        val pitch = engine.pitch.value
+        assertNotNull(pitch)
+        assertFrequency(440.0, pitch!!.frequencyHz)
+        assertEquals(AudioEngineStatus.Running(micConfig), engine.status.value)
+        assertTrue(mic.stopped)
+        assertTrue(mic.released)
+    }
+
+    @Test
+    fun closedGateSuppressesQuietMicFrame() {
+        val config = AudioConfig(AudioSourceKind.MIC, 44100)
+        val recorder = FakeRecorder(
+            config = config,
+            frames = listOf(pcmSine(440.0, 44100, amplitude = 0.002)),
+        )
+        val engine = AudioEngine(
+            recorderOpener = PcmRecorderOpener { recorder },
+            detectorFactory = { attempted ->
+                PitchDetector(
+                    sampleRate = attempted.sampleRate,
+                    rmsThreshold = 0.0,
+                )
+            },
+            dispatcher = Dispatchers.Unconfined,
+        )
+
+        engine.start()
+
+        assertEquals(AudioEngineStatus.Running(config), engine.status.value)
+        assertNull(engine.pitch.value)
+        assertTrue(recorder.stopped)
+        assertTrue(recorder.released)
+    }
+
+    @Test
+    fun negativeReadResultStopsLoopAndClearsState() {
+        val config = AudioConfig(AudioSourceKind.UNPROCESSED, 44100)
+        val attempts = mutableListOf<AudioConfig>()
+        val recorder = FakeRecorder(
+            config = config,
+            frames = listOf(pcmSine(440.0, 44100)),
+            readFailure = -3,
+        )
+        val engine = AudioEngine(
+            recorderOpener = PcmRecorderOpener { attempted ->
+                attempts += attempted
+                if (attempted == config) recorder else error("unexpected config $attempted")
+            },
+            detectorFactory = { attempted ->
+                PitchDetector(
+                    sampleRate = attempted.sampleRate,
+                    rmsThreshold = 0.0,
+                )
+            },
+            dispatcher = Dispatchers.Unconfined,
+        )
+
+        engine.start()
+
+        assertEquals(listOf(config), attempts)
+        assertEquals(
+            AudioEngineStatus.Error("AudioRecord read failed: -3"),
+            engine.status.value,
+        )
+        assertNull(engine.pitch.value)
+        assertEquals(0f, engine.signalLevel.value, 0f)
+        assertTrue(recorder.stopped)
+        assertTrue(recorder.released)
+    }
+
+    @Test
     fun permissionDeniedStopsFallbackAndUpdatesStatus() {
         val attempts = mutableListOf<AudioConfig>()
         val engine = AudioEngine(
@@ -111,7 +229,12 @@ class AudioEngineTest {
                 attempts += config
                 throw SecurityException("RECORD_AUDIO denied")
             },
-            detectorFactory = { sampleRate -> PitchDetector(sampleRate = sampleRate) },
+            detectorFactory = { config ->
+                PitchDetector(
+                    sampleRate = config.sampleRate,
+                    rmsThreshold = 0.0,
+                )
+            },
             dispatcher = Dispatchers.Unconfined,
         )
 
@@ -133,7 +256,12 @@ class AudioEngineTest {
                 attempts += config
                 throw IllegalStateException("no audio input")
             },
-            detectorFactory = { sampleRate -> PitchDetector(sampleRate = sampleRate) },
+            detectorFactory = { config ->
+                PitchDetector(
+                    sampleRate = config.sampleRate,
+                    rmsThreshold = 0.0,
+                )
+            },
             dispatcher = Dispatchers.Unconfined,
         )
 
@@ -171,6 +299,7 @@ class AudioEngineTest {
     private class FakeRecorder(
         override val config: AudioConfig,
         frames: List<ShortArray>,
+        private val readFailure: Int? = null,
     ) : PcmRecorder {
         private val pendingFrames = frames.toMutableList()
         var started = false
@@ -183,7 +312,10 @@ class AudioEngineTest {
 
         override fun read(buffer: ShortArray, offset: Int, size: Int): Int {
             val frame = pendingFrames.removeFirstOrNull()
-                ?: throw CancellationException("test input finished")
+            if (frame == null) {
+                readFailure?.let { return it }
+                throw CancellationException("test input finished")
+            }
             val count = minOf(size, frame.size)
             frame.copyInto(buffer, offset, 0, count)
             return count

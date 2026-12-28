@@ -1,9 +1,27 @@
 package com.drkforest.fretlock.ui
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class TunerScreenTest {
+    @Test
+    fun signalBarUsesLogScaleForQuietLevels() {
+        assertEquals(0f, signalLevelFraction(0f), 0.0001f)
+        assertTrue(signalLevelFraction(0.0001f) > 0.05f)
+        assertTrue(signalLevelFraction(0.003f) > signalLevelFraction(0.0001f))
+        assertTrue(signalLevelFraction(0.003f) < 1f)
+        assertEquals(1f, signalLevelFraction(1f), 0.0001f)
+    }
+
+    @Test
+    fun dbfsReflectsQuietRmsLevels() {
+        assertNull(signalDbfs(0f))
+        assertEquals(-80f, signalDbfs(0.0001f)!!, 0.1f)
+        assertEquals(-50.46f, signalDbfs(0.003f)!!, 0.1f)
+    }
+
     @Test
     fun inTuneZoneCoversPlusMinusThreeCents() {
         assertEquals(TuningAccuracy.IN_TUNE, classifyTuning(0.0))

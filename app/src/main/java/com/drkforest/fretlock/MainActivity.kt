@@ -47,10 +47,12 @@ class MainActivity : ComponentActivity() {
         setContent {
             val pitch by audioEngine.pitch.collectAsStateWithLifecycle()
             val status by audioEngine.status.collectAsStateWithLifecycle()
+            val signalRms by audioEngine.signalLevel.collectAsStateWithLifecycle()
             FretLockTheme {
                 TunerScreen(
                     pitch = pitch,
                     status = status,
+                    signalRms = signalRms,
                     permissionGranted = permissionGranted,
                     permissionDenied = permissionDenied,
                     onRequestPermission = ::requestRecordPermission,

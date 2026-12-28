@@ -34,15 +34,30 @@ import com.drkforest.fretlock.audio.NoteUtils
 import com.drkforest.fretlock.audio.PitchResult
 import java.util.Locale
 import kotlin.math.abs
+import kotlin.math.log10
 
 private val BackgroundColor = Color(0xFF0D0D0D)
 private val SurfaceColor = Color(0xFF121212)
 private val MutedColor = Color(0xFF8A8A8A)
 private val TrackColor = Color(0xFF2A2A2A)
 private val TickColor = Color(0xFF4A4A4A)
+private val SignalColor = Color(0xFF64B5F6)
 private val InTuneColor = Color(0xFF4CAF50)
 private val CloseColor = Color(0xFFFFB300)
 private val FarColor = Color(0xFFE53935)
+private const val MIN_SIGNAL_DBFS = -90f
+private const val MAX_SIGNAL_DBFS = 0f
+
+internal fun signalDbfs(signalRms: Float): Float? {
+    if (signalRms <= 0f) return null
+    return 20f * log10(signalRms.coerceIn(1e-6f, 1f))
+}
+
+internal fun signalLevelFraction(signalRms: Float): Float {
+    val dbfs = signalDbfs(signalRms) ?: return 0f
+    return ((dbfs - MIN_SIGNAL_DBFS) / (MAX_SIGNAL_DBFS - MIN_SIGNAL_DBFS))
+        .coerceIn(0f, 1f)
+}
 
 internal enum class TuningAccuracy {
     IN_TUNE,
@@ -87,6 +102,7 @@ fun FretLockTheme(content: @Composable () -> Unit) {
 fun TunerScreen(
     pitch: PitchResult?,
     status: AudioEngineStatus,
+    signalRms: Float,
     permissionGranted: Boolean,
     permissionDenied: Boolean,
     onRequestPermission: () -> Unit,
@@ -119,7 +135,11 @@ fun TunerScreen(
                     )
                 }
                 else -> {
-                    ActiveTunerContent(pitch = pitch, status = status)
+                    ActiveTunerContent(
+                        pitch = pitch,
+                        status = status,
+                        signalRms = signalRms,
+                    )
                 }
             }
         }
@@ -130,6 +150,7 @@ fun TunerScreen(
 private fun ActiveTunerContent(
     pitch: PitchResult?,
     status: AudioEngineStatus,
+    signalRms: Float,
 ) {
     val note = pitch?.let { NoteUtils.frequencyToNote(it.frequencyHz) }
     val cents = note?.cents
@@ -171,6 +192,8 @@ private fun ActiveTunerContent(
                 fontSize = 18.sp,
                 color = MutedColor,
             )
+            Spacer(Modifier.height(14.dp))
+            SignalLevelIndicator(signalRms = signalRms)
         }
 
         Text(
@@ -215,6 +238,47 @@ private fun NoteDisplay(
                 maxLines = 1,
                 modifier = Modifier.padding(start = 6.dp, bottom = 18.dp),
             )
+        }
+    }
+}
+
+@Composable
+private fun SignalLevelIndicator(signalRms: Float) {
+    val rms = signalRms.coerceIn(0f, 1f)
+    val fraction = signalLevelFraction(rms)
+    val dbfs = signalDbfs(rms)
+
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text(
+                text = "Рівень сигналу",
+                fontSize = 12.sp,
+                color = MutedColor,
+            )
+            Text(
+                text = dbfs?.let { String.format(Locale.US, "%.1f dBFS", it) } ?: "-- dBFS",
+                fontSize = 12.sp,
+                color = MutedColor,
+            )
+        }
+        Spacer(Modifier.height(4.dp))
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(8.dp)
+                .background(TrackColor, RoundedCornerShape(4.dp)),
+        ) {
+            if (fraction > 0f) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth(fraction)
+                        .height(8.dp)
+                        .background(SignalColor, RoundedCornerShape(4.dp)),
+                )
+            }
         }
     }
 }

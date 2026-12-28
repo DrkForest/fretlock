@@ -34,3 +34,13 @@ Build a fast, lightweight, offline-only chromatic tuner Android app with minimal
 - [ ] `./gradlew assembleDebug` succeeds cleanly.
 - [ ] Stops `AudioRecord` in background.
 - [ ] Handles silence smoothly (`--` or короткий hold).
+
+## Audio Input & Adaptive Noise Gate (MVP Update)
+
+- **Source fallback:** `UNPROCESSED -> MIC` (same sample rate). If `UNPROCESSED` produces silent frames below its expected threshold during the initial check window (8 frames), `AudioEngine` automatically falls back to `MIC`.
+- **Adaptive noise gate (Schmitt trigger with hysteresis):** Replaces the rigid fixed `RMS_THRESHOLD` with a dynamic `NoiseFloorTracker`:
+  - Tracks ambient noise floor using an asymmetric EMA (drops quickly on quiet frames, rises slowly on loud frames).
+  - Applies hysteresis: `openThreshold` to start note detection, lower `holdThreshold` to sustain decaying bass notes.
+  - Ensures reliable acoustic bass and voice capture across Android devices with varying microphone/HAL sensitivities (validated on Moto Edge 50 Neo).
+- **Pre-gate signal meter:** UI receives a logarithmic `dBFS` level (`-90..0 dBFS`) computed before the pitch gate so low-level inputs remain visible even when `pitch == null`.
+- **Fail-safe read handling:** On `readResult < 0` (e.g., `ERROR_INVALID_OPERATION`), the capture loop stops cleanly, resets `pitch`/`signalLevel`, and sets engine status to `Error`.

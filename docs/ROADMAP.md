@@ -5,3 +5,11 @@
 3. **Audio Pipeline:** `AudioEngine.kt` з безпечним fallback для `UNPROCESSED` -> `MIC` та `44100` -> `48000`.
 4. **UI & Lifecycle:** `TunerScreen.kt` і `MainActivity.kt` з `RECORD_AUDIO` та `FLAG_KEEP_SCREEN_ON`.
 5. **APK & Device Test:** `./gradlew assembleDebug` -> `adb install -r` -> тест на 6/8-струнній гітарі та басу.
+
+### MVP Update: Audio Input Reliability
+- [x] `FretLockAudio` diagnostics, automatic `UNPROCESSED -> MIC` fallback, and pre-gate `dBFS` level meter.
+- [x] Fail-safe exit on negative `AudioRecord.read()` results.
+- [x] Adaptive `NoiseFloorTracker` with hysteresis (`open`/`hold` thresholds) for quiet acoustic bass and varying Android HALs.
+
+### Post-MVP (v1.1)
+- [ ] Manual sensitivity slider in settings and optional per-device noise profile persistence.

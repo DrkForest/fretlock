@@ -3,6 +3,8 @@ package com.drkforest.fretlock.audio
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.util.Log
+import kotlin.math.sqrt
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -16,6 +18,11 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.yield
+
+private const val LOG_TAG = "FretLockAudio"
+private const val LOG_EVERY_ITERATIONS = 30
+internal const val UNPROCESSED_RMS_THRESHOLD = 0.003
+internal const val UNPROCESSED_PROBE_FRAMES = 8
 
 enum class AudioSourceKind {
     UNPROCESSED,
@@ -117,12 +124,17 @@ private object AndroidPcmRecorderOpener : PcmRecorderOpener {
 
 class AudioEngine internal constructor(
     private val recorderOpener: PcmRecorderOpener,
-    private val detectorFactory: (Int) -> PitchDetector,
+    private val detectorFactory: (AudioConfig) -> PitchDetector,
     dispatcher: CoroutineDispatcher,
 ) {
     constructor() : this(
         recorderOpener = AndroidPcmRecorderOpener,
-        detectorFactory = { sampleRate -> PitchDetector(sampleRate = sampleRate) },
+        detectorFactory = { config ->
+            PitchDetector(
+                sampleRate = config.sampleRate,
+                rmsThreshold = 0.0,
+            )
+        },
         dispatcher = Dispatchers.IO,
     )
 
@@ -137,6 +149,9 @@ class AudioEngine internal constructor(
 
     private val _status = MutableStateFlow<AudioEngineStatus>(AudioEngineStatus.Idle)
     val status: StateFlow<AudioEngineStatus> = _status.asStateFlow()
+
+    private val _signalLevel = MutableStateFlow(0f)
+    val signalLevel: StateFlow<Float> = _signalLevel.asStateFlow()
 
     fun start() {
         synchronized(lock) {
@@ -157,116 +172,266 @@ class AudioEngine internal constructor(
         }
         jobToCancel?.cancel()
         _pitch.value = null
+        _signalLevel.value = 0f
         _status.value = AudioEngineStatus.Idle
     }
 
     private suspend fun captureLoop() {
-        when (val openResult = openRecorder()) {
-            is OpenResult.Success -> capture(openResult.recorder)
-            is OpenResult.PermissionDenied -> {
-                if (currentCoroutineContext().isActive) {
-                    _pitch.value = null
-                    _status.value = AudioEngineStatus.PermissionDenied
+        val configs = audioConfigCandidates()
+        var index = 0
+        var lastError: String? = null
+
+        while (index < configs.size && currentCoroutineContext().isActive) {
+            val config = configs[index]
+            when (val openResult = openRecorder(config)) {
+                is OpenResult.Success -> {
+                    when (val outcome = capture(openResult.recorder)) {
+                        CaptureOutcome.Terminated -> return
+                        is CaptureOutcome.SilentSource -> {
+                            index = fallbackIndexAfterSilentSource(configs, index, config)
+                            lastError = null
+                            if (currentCoroutineContext().isActive) {
+                                _status.value = AudioEngineStatus.Starting
+                            }
+                        }
+                    }
                 }
-            }
-            is OpenResult.Failed -> {
-                if (currentCoroutineContext().isActive) {
-                    _pitch.value = null
-                    _status.value = AudioEngineStatus.Error(openResult.message)
+                is OpenResult.PermissionDenied -> {
+                    if (currentCoroutineContext().isActive) {
+                        _pitch.value = null
+                        _signalLevel.value = 0f
+                        _status.value = AudioEngineStatus.PermissionDenied
+                    }
+                    return
+                }
+                is OpenResult.Failed -> {
+                    lastError = openResult.message
+                    index++
                 }
             }
         }
+
+        if (currentCoroutineContext().isActive) {
+            _pitch.value = null
+            _signalLevel.value = 0f
+            _status.value = AudioEngineStatus.Error(
+                lastError ?: "No supported audio configuration",
+            )
+        }
     }
 
-    private suspend fun capture(recorder: PcmRecorder) {
+    private suspend fun capture(recorder: PcmRecorder): CaptureOutcome {
         activeRecorder = recorder
         try {
-            if (!currentCoroutineContext().isActive) return
+            if (!currentCoroutineContext().isActive) return CaptureOutcome.Terminated
+            _signalLevel.value = 0f
             _status.value = AudioEngineStatus.Running(recorder.config)
+            val detector = detectorFactory(recorder.config)
+            val noiseFloorTracker = NoiseFloorTracker()
+            logAudio(
+                "capture start config=${recorder.config} " +
+                    "noiseFloor=${noiseFloorTracker.noiseFloor} " +
+                    "openThreshold=${noiseFloorTracker.openThreshold}",
+            )
 
-            val detector = detectorFactory(recorder.config.sampleRate)
             val frame = ShortArray(PitchDetector.BUFFER_SIZE)
             var filled = 0
+            var iteration = 0
+            var lastReadResult = 0
+            var lastReadMs = 0L
+            var lastRms = 0.0
+            var lastPitch: PitchResult? = null
+            var probeFrames = 0
+            var probePeakRms = 0.0
+            var probeSumRms = 0.0
+            var unprocessedProbeDone =
+                recorder.config.source != AudioSourceKind.UNPROCESSED
+
+            fun logSnapshot() {
+                logAudio(
+                    "iter=$iteration readResult=$lastReadResult readMs=$lastReadMs " +
+                        "rms=$lastRms pitch=${lastPitch?.frequencyHz ?: "null"} " +
+                        "pitchFlow=${_pitch.value?.frequencyHz ?: "null"} " +
+                        "statusFlow=${_status.value} signalFlow=${_signalLevel.value} " +
+                        "noiseFloor=${noiseFloorTracker.noiseFloor} " +
+                        "openThreshold=${noiseFloorTracker.openThreshold} " +
+                        "holdThreshold=${noiseFloorTracker.holdThreshold} " +
+                        "gateOpen=${noiseFloorTracker.gateOpen}",
+                )
+            }
 
             while (currentCoroutineContext().isActive) {
+                val readStartedNs = System.nanoTime()
                 val count = recorder.read(frame, filled, frame.size - filled)
+                lastReadMs = (System.nanoTime() - readStartedNs) / 1_000_000
+                iteration++
+                lastReadResult = count
+
                 if (count < 0) {
+                    logSnapshot()
+                    _pitch.value = null
+                    _signalLevel.value = 0f
                     if (currentCoroutineContext().isActive) {
-                        _pitch.value = null
                         _status.value = AudioEngineStatus.Error("AudioRecord read failed: $count")
                     }
-                    break
+                    return CaptureOutcome.Terminated
                 }
                 if (count == 0) {
+                    if (iteration % LOG_EVERY_ITERATIONS == 0) logSnapshot()
                     yield()
                     continue
                 }
 
                 filled += count
                 if (filled == frame.size) {
-                    _pitch.value = detector.detect(frame)
+                    val rms = calculateSignalRms(frame)
+                    _signalLevel.value = rms.toFloat()
+                    lastRms = rms
+                    val gateOpen = noiseFloorTracker.update(rms.toFloat())
+
+                    if (!unprocessedProbeDone) {
+                        probeFrames++
+                        probePeakRms = maxOf(probePeakRms, rms)
+                        probeSumRms += rms
+                        if (probeFrames >= UNPROCESSED_PROBE_FRAMES) {
+                            unprocessedProbeDone = true
+                            if (probePeakRms < UNPROCESSED_RMS_THRESHOLD) {
+                                val averageRms = probeSumRms / probeFrames
+                                logAudio(
+                                    "source silent config=${recorder.config} " +
+                                        "frames=$probeFrames peakRms=$probePeakRms " +
+                                        "avgRms=$averageRms " +
+                                        "expectedRms=$UNPROCESSED_RMS_THRESHOLD " +
+                                        "noiseFloor=${noiseFloorTracker.noiseFloor} " +
+                                        "openThreshold=${noiseFloorTracker.openThreshold} " +
+                                        "gateOpen=${noiseFloorTracker.gateOpen} " +
+                                        "fallbackTo=MIC",
+                                )
+                                _pitch.value = null
+                                lastPitch = null
+                                return CaptureOutcome.SilentSource(
+                                    peakRms = probePeakRms,
+                                    averageRms = averageRms,
+                                )
+                            }
+                        }
+                    }
+
+                    val pitch = if (gateOpen) {
+                        detector.detect(frame)
+                    } else {
+                        detector.reset()
+                        null
+                    }
+                    lastPitch = pitch
+                    _pitch.value = pitch
                     filled = 0
                 }
+
+                if (iteration % LOG_EVERY_ITERATIONS == 0) logSnapshot()
             }
+            return CaptureOutcome.Terminated
         } catch (e: CancellationException) {
             throw e
         } catch (e: SecurityException) {
             if (currentCoroutineContext().isActive) {
                 _pitch.value = null
+                _signalLevel.value = 0f
                 _status.value = AudioEngineStatus.PermissionDenied
             }
+            return CaptureOutcome.Terminated
         } catch (e: RuntimeException) {
             if (currentCoroutineContext().isActive) {
                 _pitch.value = null
+                _signalLevel.value = 0f
                 _status.value = AudioEngineStatus.Error(e.message ?: "Audio capture failed")
             }
+            return CaptureOutcome.Terminated
         } finally {
-            if (activeRecorder === recorder) activeRecorder = null
+            if (activeRecorder === recorder) {
+                activeRecorder = null
+                _signalLevel.value = 0f
+            }
             ignoreFailure { recorder.stop() }
             ignoreFailure { recorder.release() }
         }
     }
 
-    private fun openRecorder(): OpenResult {
-        var lastError: Throwable? = null
-
-        for (config in audioConfigCandidates()) {
-            var recorder: PcmRecorder? = null
-            try {
-                val opened = recorderOpener.open(config)
-                recorder = opened
-                opened.start()
-                return OpenResult.Success(opened)
-            } catch (e: SecurityException) {
-                recorder?.let { failed ->
-                    ignoreFailure { failed.stop() }
-                    ignoreFailure { failed.release() }
-                }
-                return OpenResult.PermissionDenied
-            } catch (e: RuntimeException) {
-                recorder?.let { failed ->
-                    ignoreFailure { failed.stop() }
-                    ignoreFailure { failed.release() }
-                }
-                lastError = e
-            }
+    private fun fallbackIndexAfterSilentSource(
+        configs: List<AudioConfig>,
+        currentIndex: Int,
+        config: AudioConfig,
+    ): Int {
+        val micIndex = configs.indexOfFirst { candidate ->
+            candidate.source == AudioSourceKind.MIC &&
+                candidate.sampleRate == config.sampleRate
         }
+        return if (micIndex > currentIndex) micIndex else currentIndex + 1
+    }
 
-        return OpenResult.Failed(
-            lastError?.message ?: "No supported audio configuration",
-        )
+    private fun openRecorder(config: AudioConfig): OpenResult {
+        var recorder: PcmRecorder? = null
+        return try {
+            val opened = recorderOpener.open(config)
+            recorder = opened
+            opened.start()
+            OpenResult.Success(opened)
+        } catch (e: SecurityException) {
+            releaseRecorder(recorder)
+            OpenResult.PermissionDenied
+        } catch (e: RuntimeException) {
+            releaseRecorder(recorder)
+            OpenResult.Failed(e.message)
+        }
+    }
+
+    private fun releaseRecorder(recorder: PcmRecorder?) {
+        recorder?.let { failed ->
+            ignoreFailure { failed.stop() }
+            ignoreFailure { failed.release() }
+        }
     }
 
     private sealed interface OpenResult {
         data class Success(val recorder: PcmRecorder) : OpenResult
         data object PermissionDenied : OpenResult
-        data class Failed(val message: String) : OpenResult
+        data class Failed(val message: String?) : OpenResult
+    }
+
+    private sealed interface CaptureOutcome {
+        data object Terminated : CaptureOutcome
+        data class SilentSource(
+            val peakRms: Double,
+            val averageRms: Double,
+        ) : CaptureOutcome
     }
 }
 
 private fun ignoreFailure(action: () -> Unit) {
     try {
         action()
+    } catch (_: RuntimeException) {
+    }
+}
+
+private fun calculateSignalRms(samples: ShortArray): Double {
+    var sum = 0.0
+    for (sample in samples) {
+        sum += sample / 32768.0
+    }
+    val mean = sum / samples.size
+
+    var sumSquares = 0.0
+    for (sample in samples) {
+        val value = sample / 32768.0 - mean
+        sumSquares += value * value
+    }
+    return sqrt(sumSquares / samples.size)
+}
+
+private fun logAudio(message: String) {
+    try {
+        Log.d(LOG_TAG, message)
     } catch (_: RuntimeException) {
     }
 }
