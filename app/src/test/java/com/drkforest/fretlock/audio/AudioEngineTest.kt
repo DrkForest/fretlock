@@ -186,6 +186,64 @@ class AudioEngineTest {
     }
 
     @Test
+    fun graceWindowHoldsLastPitchAcrossShortMissedFrames() {
+        val config = AudioConfig(AudioSourceKind.MIC, 44100)
+        val recorder = FakeRecorder(
+            config = config,
+            frames = listOf(
+                pcmSine(440.0, 44100),
+                pcmSine(1800.0, 44100),
+                pcmSine(1800.0, 44100),
+            ),
+        )
+        val engine = AudioEngine(
+            recorderOpener = PcmRecorderOpener { recorder },
+            detectorFactory = { attempted ->
+                PitchDetector(
+                    sampleRate = attempted.sampleRate,
+                    rmsThreshold = 0.0,
+                )
+            },
+            dispatcher = Dispatchers.Unconfined,
+        )
+
+        engine.start()
+
+        val pitch = engine.pitch.value
+        assertNotNull(pitch)
+        assertFrequency(440.0, pitch!!.frequencyHz)
+    }
+
+    @Test
+    fun graceWindowClearsPitchAfterRepeatedMisses() {
+        val config = AudioConfig(AudioSourceKind.MIC, 44100)
+        val recorder = FakeRecorder(
+            config = config,
+            frames = listOf(
+                pcmSine(440.0, 44100),
+                pcmSine(1800.0, 44100),
+                pcmSine(1800.0, 44100),
+                pcmSine(1800.0, 44100),
+            ),
+        )
+        val engine = AudioEngine(
+            recorderOpener = PcmRecorderOpener { recorder },
+            detectorFactory = { attempted ->
+                PitchDetector(
+                    sampleRate = attempted.sampleRate,
+                    rmsThreshold = 0.0,
+                )
+            },
+            dispatcher = Dispatchers.Unconfined,
+        )
+
+        engine.start()
+
+        assertEquals(AudioEngineStatus.Running(config), engine.status.value)
+        assertNull(engine.pitch.value)
+    }
+
+    @Test
     fun negativeReadResultStopsLoopAndClearsState() {
         val config = AudioConfig(AudioSourceKind.UNPROCESSED, 44100)
         val attempts = mutableListOf<AudioConfig>()

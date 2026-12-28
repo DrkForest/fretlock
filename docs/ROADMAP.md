@@ -13,3 +13,9 @@
 
 ### Post-MVP (v1.1)
 - [ ] Manual sensitivity slider in settings and optional per-device noise profile persistence.
+
+### MVP Update: Bass Sustain & Stability
+- [x] Add gate hang time (hold timer) and pitch grace window in `AudioEngine` / `NoiseFloorTracker`.
+- [x] Block/dampen upward `noiseFloor` adaptation while `gateOpen == true`.
+- [x] Add short median smoothing for `pitch`.
+- [ ] Re-verify sustain hold, grace window and median smoothing on unplugged electric bass (Moto Edge 50 Neo).

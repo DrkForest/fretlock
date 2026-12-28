@@ -23,6 +23,8 @@ private const val LOG_TAG = "FretLockAudio"
 private const val LOG_EVERY_ITERATIONS = 30
 internal const val UNPROCESSED_RMS_THRESHOLD = 0.003
 internal const val UNPROCESSED_PROBE_FRAMES = 8
+internal const val PITCH_GRACE_MISSES = 2
+internal const val PITCH_MEDIAN_WINDOW = 3
 
 enum class AudioSourceKind {
     UNPROCESSED,
@@ -59,6 +61,55 @@ internal interface PcmRecorder {
 
 internal fun interface PcmRecorderOpener {
     fun open(config: AudioConfig): PcmRecorder
+}
+
+internal class PitchStabilizer(
+    private val medianWindow: Int = PITCH_MEDIAN_WINDOW,
+    private val graceMisses: Int = PITCH_GRACE_MISSES,
+) {
+    private val recentFrequencies = ArrayDeque<Double>()
+    private var lastPitch: PitchResult? = null
+    private var consecutiveMisses = 0
+
+    init {
+        require(medianWindow > 0) { "Median window must be positive" }
+        require(graceMisses >= 0) { "Grace misses must be non-negative" }
+    }
+
+    fun onFrame(raw: PitchResult?): PitchResult? {
+        if (raw == null) {
+            val held = lastPitch
+            if (held != null && consecutiveMisses < graceMisses) {
+                consecutiveMisses++
+                return held
+            }
+            reset()
+            return null
+        }
+
+        consecutiveMisses = 0
+        recentFrequencies.addLast(raw.frequencyHz)
+        while (recentFrequencies.size > medianWindow) {
+            recentFrequencies.removeFirst()
+        }
+
+        val sorted = recentFrequencies.sorted()
+        val middle = sorted.size / 2
+        val medianFrequency = if (sorted.size % 2 == 1) {
+            sorted[middle]
+        } else {
+            (sorted[middle - 1] + sorted[middle]) / 2.0
+        }
+        val stabilized = raw.copy(frequencyHz = medianFrequency)
+        lastPitch = stabilized
+        return stabilized
+    }
+
+    fun reset() {
+        recentFrequencies.clear()
+        lastPitch = null
+        consecutiveMisses = 0
+    }
 }
 
 private class AndroidPcmRecorder(
@@ -228,6 +279,7 @@ class AudioEngine internal constructor(
             _status.value = AudioEngineStatus.Running(recorder.config)
             val detector = detectorFactory(recorder.config)
             val noiseFloorTracker = NoiseFloorTracker()
+            val pitchStabilizer = PitchStabilizer()
             logAudio(
                 "capture start config=${recorder.config} " +
                     "noiseFloor=${noiseFloorTracker.noiseFloor} " +
@@ -309,6 +361,7 @@ class AudioEngine internal constructor(
                                 )
                                 _pitch.value = null
                                 lastPitch = null
+                                pitchStabilizer.reset()
                                 return CaptureOutcome.SilentSource(
                                     peakRms = probePeakRms,
                                     averageRms = averageRms,
@@ -318,9 +371,10 @@ class AudioEngine internal constructor(
                     }
 
                     val pitch = if (gateOpen) {
-                        detector.detect(frame)
+                        pitchStabilizer.onFrame(detector.detect(frame))
                     } else {
                         detector.reset()
+                        pitchStabilizer.reset()
                         null
                     }
                     lastPitch = pitch

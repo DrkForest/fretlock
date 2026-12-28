@@ -44,3 +44,10 @@ Build a fast, lightweight, offline-only chromatic tuner Android app with minimal
   - Ensures reliable acoustic bass and voice capture across Android devices with varying microphone/HAL sensitivities (validated on Moto Edge 50 Neo).
 - **Pre-gate signal meter:** UI receives a logarithmic `dBFS` level (`-90..0 dBFS`) computed before the pitch gate so low-level inputs remain visible even when `pitch == null`.
 - **Fail-safe read handling:** On `readResult < 0` (e.g., `ERROR_INVALID_OPERATION`), the capture loop stops cleanly, resets `pitch`/`signalLevel`, and sets engine status to `Error`.
+
+## Sustain Hold, Pitch Grace & Noise-Floor Guard (MVP Update)
+
+- **Gate hold / hang time:** When RMS drops below `holdThreshold`, keep the gate open for a short hang window (e.g., ~300–500 ms) so decaying bass notes do not drop out between frames.
+- **Pitch grace window:** Do not reset `pitch` to `null` on isolated missed frames during an active note; hold the last valid reading briefly and clear only after consecutive misses.
+- **Noise-floor protection:** Suppress or strongly dampen upward `noiseFloor` updates while `gateOpen == true` so sustained low-end notes do not raise their own threshold.
+- **Low-end stability (optional/lightweight):** Short median smoothing (3–5 frames) to reduce octave jumps during attack/decay without changing core YIN math in `PitchDetector.kt`.

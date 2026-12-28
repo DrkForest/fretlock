@@ -29,9 +29,20 @@ class NoiseFloorTrackerTest {
     fun loudFramesRaiseNoiseFloorSlowly() {
         val tracker = NoiseFloorTracker(initialNoiseFloor = 0.01f)
 
-        tracker.update(0.02f)
+        tracker.update(0.015f)
 
-        assertEquals(0.01005f, tracker.noiseFloor, 0.000001f)
+        assertEquals(0.010025f, tracker.noiseFloor, 0.000001f)
+    }
+
+    @Test
+    fun noiseFloorDoesNotRiseWhileGateIsOpen() {
+        val tracker = NoiseFloorTracker()
+
+        assertTrue(tracker.update(0.05f))
+        assertEquals(0.001f, tracker.noiseFloor, 0.000001f)
+
+        assertTrue(tracker.update(0.5f))
+        assertEquals(0.001f, tracker.noiseFloor, 0.000001f)
     }
 
     @Test
@@ -60,7 +71,7 @@ class NoiseFloorTrackerTest {
 
     @Test
     fun gateUsesHysteresisToOpenAndHold() {
-        val tracker = NoiseFloorTracker()
+        val tracker = NoiseFloorTracker(hangTimeMs = 0L)
 
         assertFalse(tracker.update(0.003f))
         assertFalse(tracker.gateOpen)
@@ -75,5 +86,56 @@ class NoiseFloorTrackerTest {
         val belowHold = tracker.holdThreshold * 0.9f
         assertFalse(tracker.update(belowHold))
         assertFalse(tracker.gateOpen)
+    }
+
+    @Test
+    fun gateStaysOpenDuringHangWindowAfterRmsDropsBelowHold() {
+        val clock = FakeClock()
+        val tracker = NoiseFloorTracker(
+            hangTimeMs = 400L,
+            clockMs = { clock.nowMs },
+        )
+
+        assertTrue(tracker.update(tracker.openThreshold))
+        val belowHold = tracker.holdThreshold * 0.5f
+        assertTrue(tracker.update(belowHold))
+
+        clock.advance(399L)
+        assertTrue(tracker.update(belowHold))
+
+        clock.advance(2L)
+        assertFalse(tracker.update(belowHold))
+        assertFalse(tracker.gateOpen)
+    }
+
+    @Test
+    fun recoveryAboveHoldResetsHangTimer() {
+        val clock = FakeClock()
+        val tracker = NoiseFloorTracker(
+            hangTimeMs = 400L,
+            clockMs = { clock.nowMs },
+        )
+
+        assertTrue(tracker.update(tracker.openThreshold))
+        val belowHold = tracker.holdThreshold * 0.5f
+        assertTrue(tracker.update(belowHold))
+
+        clock.advance(300L)
+        assertTrue(tracker.update(tracker.holdThreshold * 1.1f))
+        assertTrue(tracker.update(belowHold))
+
+        clock.advance(399L)
+        assertTrue(tracker.update(belowHold))
+
+        clock.advance(2L)
+        assertFalse(tracker.update(belowHold))
+    }
+
+    private class FakeClock(
+        var nowMs: Long = 0L,
+    ) {
+        fun advance(ms: Long) {
+            nowMs += ms
+        }
     }
 }
