@@ -51,3 +51,13 @@ Build a fast, lightweight, offline-only chromatic tuner Android app with minimal
 - **Pitch grace window:** Do not reset `pitch` to `null` on isolated missed frames during an active note; hold the last valid reading briefly and clear only after consecutive misses.
 - **Noise-floor protection:** Suppress or strongly dampen upward `noiseFloor` updates while `gateOpen == true` so sustained low-end notes do not raise their own threshold.
 - **Low-end stability (optional/lightweight):** Short median smoothing (3–5 frames) to reduce octave jumps during attack/decay without changing core YIN math in `PitchDetector.kt`.
+
+## Minimal Level Meter & Discord-Style Noise Gate (MVP Update)
+
+- **Minimalist level meter:** Embedded as a thin, low-contrast signal bar integrated into `TunerScreen` (no heavy frames or debug clutter). Reflects pre-gate `dBFS` level, tints by gate/active state, and displays a subtle threshold marker when gating is active. Numeric `dBFS` stays hidden or secondary.
+- **Noise gate controls (Discord-style):**
+  - `enabled` (`Boolean`, default `true`): toggles RMS gating on/off. When off, frames pass to `PitchDetector` without RMS gating (keeping fail-safe exit on `readResult < 0`).
+  - `mode` (`AUTO | MANUAL`, default `AUTO`):
+    - `AUTO`: uses `NoiseFloorTracker` with hysteresis (`openThreshold` / `holdThreshold`) and `hangMs`.
+    - `MANUAL`: uses a user-defined `manualThresholdDb` (e.g., `-85..-20 dBFS`, converted to RMS) plus `hangMs` for sustain.
+- **Compact UI access:** Main tuner screen stays clean; controls (`On/Off`, `Auto/Manual`, `dBFS` slider) live in a compact bottom sheet or dialog.

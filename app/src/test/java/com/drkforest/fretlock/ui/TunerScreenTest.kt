@@ -23,6 +23,16 @@ class TunerScreenTest {
     }
 
     @Test
+    fun thresholdMarkerMapsDbfsRangeToBarFraction() {
+        assertNull(signalThresholdFraction(null))
+        assertEquals(0f, signalThresholdFraction(-90f)!!, 0.0001f)
+        assertEquals(25f / 90f, signalThresholdFraction(-65f)!!, 0.0001f)
+        assertEquals(1f, signalThresholdFraction(0f)!!, 0.0001f)
+        assertEquals(0f, signalThresholdFraction(-120f)!!, 0.0001f)
+        assertEquals(1f, signalThresholdFraction(10f)!!, 0.0001f)
+    }
+
+    @Test
     fun inTuneZoneCoversPlusMinusThreeCents() {
         assertEquals(TuningAccuracy.IN_TUNE, classifyTuning(0.0))
         assertEquals(TuningAccuracy.IN_TUNE, classifyTuning(3.0))

@@ -8,6 +8,7 @@ import kotlin.math.sin
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -328,6 +329,159 @@ class AudioEngineTest {
         assertEquals(audioConfigCandidates(), attempts)
         assertEquals(AudioEngineStatus.Error("no audio input"), engine.status.value)
         assertNull(engine.pitch.value)
+    }
+
+    @Test
+    fun disabledGatePassesQuietMicFrameToDetector() {
+        val config = AudioConfig(AudioSourceKind.MIC, 44100)
+        val recorder = FakeRecorder(
+            config = config,
+            frames = listOf(pcmSine(440.0, 44100, amplitude = 0.002)),
+        )
+        val engine = AudioEngine(
+            recorderOpener = PcmRecorderOpener { recorder },
+            detectorFactory = { attempted ->
+                PitchDetector(
+                    sampleRate = attempted.sampleRate,
+                    rmsThreshold = 0.0,
+                )
+            },
+            dispatcher = Dispatchers.Unconfined,
+        )
+
+        engine.setNoiseGateConfig(NoiseGateConfig(enabled = false))
+        engine.start()
+
+        assertEquals(AudioEngineStatus.Running(config), engine.status.value)
+        assertNull(engine.effectiveThresholdDb.value)
+        assertTrue(engine.gateOpen.value)
+        val pitch = engine.pitch.value
+        assertNotNull(pitch)
+        assertFrequency(440.0, pitch!!.frequencyHz)
+    }
+
+    @Test
+    fun manualGateSuppressesFrameBelowManualThreshold() {
+        val config = AudioConfig(AudioSourceKind.MIC, 44100)
+        val recorder = FakeRecorder(
+            config = config,
+            frames = listOf(pcmSine(440.0, 44100, amplitude = 0.01)),
+        )
+        val engine = AudioEngine(
+            recorderOpener = PcmRecorderOpener { recorder },
+            detectorFactory = { attempted ->
+                PitchDetector(
+                    sampleRate = attempted.sampleRate,
+                    rmsThreshold = 0.0,
+                )
+            },
+            dispatcher = Dispatchers.Unconfined,
+        )
+
+        engine.setNoiseGateConfig(
+            NoiseGateConfig(
+                mode = NoiseGateMode.MANUAL,
+                manualThresholdDb = -30f,
+            ),
+        )
+        engine.start()
+
+        assertEquals(AudioEngineStatus.Running(config), engine.status.value)
+        assertEquals(-30f, engine.effectiveThresholdDb.value!!, 0.0001f)
+        assertFalse(engine.gateOpen.value)
+        assertNull(engine.pitch.value)
+    }
+
+    @Test
+    fun manualGateOpensQuietFrameAboveManualThreshold() {
+        val config = AudioConfig(AudioSourceKind.MIC, 44100)
+        val recorder = FakeRecorder(
+            config = config,
+            frames = listOf(pcmSine(440.0, 44100, amplitude = 0.002)),
+        )
+        val engine = AudioEngine(
+            recorderOpener = PcmRecorderOpener { recorder },
+            detectorFactory = { attempted ->
+                PitchDetector(
+                    sampleRate = attempted.sampleRate,
+                    rmsThreshold = 0.0,
+                )
+            },
+            dispatcher = Dispatchers.Unconfined,
+        )
+
+        engine.setNoiseGateConfig(
+            NoiseGateConfig(
+                mode = NoiseGateMode.MANUAL,
+                manualThresholdDb = -65f,
+            ),
+        )
+        engine.start()
+
+        assertEquals(AudioEngineStatus.Running(config), engine.status.value)
+        assertEquals(-65f, engine.effectiveThresholdDb.value!!, 0.0001f)
+        assertTrue(engine.gateOpen.value)
+        val pitch = engine.pitch.value
+        assertNotNull(pitch)
+        assertFrequency(440.0, pitch!!.frequencyHz)
+    }
+
+    @Test
+    fun autoGateReportsEffectiveThresholdFromTracker() {
+        val config = AudioConfig(AudioSourceKind.MIC, 44100)
+        val recorder = FakeRecorder(
+            config = config,
+            frames = listOf(pcmSine(440.0, 44100, amplitude = 0.002)),
+        )
+        val engine = AudioEngine(
+            recorderOpener = PcmRecorderOpener { recorder },
+            detectorFactory = { attempted ->
+                PitchDetector(
+                    sampleRate = attempted.sampleRate,
+                    rmsThreshold = 0.0,
+                )
+            },
+            dispatcher = Dispatchers.Unconfined,
+        )
+
+        engine.start()
+
+        val thresholdDb = engine.effectiveThresholdDb.value
+        assertNotNull(thresholdDb)
+        assertTrue(thresholdDb!! in -49f..-47f)
+        assertFalse(engine.gateOpen.value)
+        assertNull(engine.pitch.value)
+    }
+
+    @Test
+    fun gateConfigStateUpdatesEffectiveThresholdAndGateState() {
+        val engine = AudioEngine(
+            recorderOpener = PcmRecorderOpener { error("not started") },
+            detectorFactory = { config ->
+                PitchDetector(
+                    sampleRate = config.sampleRate,
+                    rmsThreshold = 0.0,
+                )
+            },
+            dispatcher = Dispatchers.Unconfined,
+        )
+
+        engine.setNoiseGateConfig(NoiseGateConfig(enabled = false))
+        assertNull(engine.effectiveThresholdDb.value)
+        assertTrue(engine.gateOpen.value)
+
+        engine.setNoiseGateConfig(
+            NoiseGateConfig(
+                mode = NoiseGateMode.MANUAL,
+                manualThresholdDb = -55f,
+            ),
+        )
+        assertEquals(-55f, engine.effectiveThresholdDb.value!!, 0.0001f)
+        assertFalse(engine.gateOpen.value)
+
+        engine.setNoiseGateConfig(NoiseGateConfig(mode = NoiseGateMode.AUTO))
+        assertNotNull(engine.effectiveThresholdDb.value)
+        assertFalse(engine.gateOpen.value)
     }
 
     private fun pcmSine(

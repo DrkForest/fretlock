@@ -19,3 +19,8 @@
 - [x] Block/dampen upward `noiseFloor` adaptation while `gateOpen == true`.
 - [x] Add short median smoothing for `pitch`.
 - [ ] Re-verify sustain hold, grace window and median smoothing on unplugged electric bass (Moto Edge 50 Neo).
+
+### MVP Update: Minimal Meter & Gate Controls
+- [x] Restyle signal meter in `TunerScreen` to match minimalist UI with optional threshold marker.
+- [x] Add Discord-style gate controls (`enabled`, `AUTO`/`MANUAL`, `manualThresholdDb` slider) in `AudioEngine`/state and compact sheet.
+- [ ] Verify unplugged bass (especially low strings) and re-test on Moto Edge 50 Neo.

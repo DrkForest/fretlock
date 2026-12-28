@@ -59,6 +59,11 @@ class NoiseFloorTracker(
         return gateOpen
     }
 
+    fun resetGate() {
+        gateOpen = false
+        holdUntilMs = null
+    }
+
     companion object {
         const val INITIAL_NOISE_FLOOR = 0.001f
         const val MIN_RMS_FLOOR = 0.0005f

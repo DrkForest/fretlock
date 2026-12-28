@@ -16,11 +16,14 @@ import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.drkforest.fretlock.audio.AudioEngine
+import com.drkforest.fretlock.audio.NoiseGateConfig
+import com.drkforest.fretlock.audio.NoiseGateConfigStore
 import com.drkforest.fretlock.ui.FretLockTheme
 import com.drkforest.fretlock.ui.TunerScreen
 
 class MainActivity : ComponentActivity() {
     private val audioEngine = AudioEngine()
+    private lateinit var noiseGateConfigStore: NoiseGateConfigStore
 
     private var permissionGranted by mutableStateOf(false)
     private var permissionDenied by mutableStateOf(false)
@@ -44,20 +47,30 @@ class MainActivity : ComponentActivity() {
         permissionDenied = savedInstanceState?.getBoolean(KEY_PERMISSION_DENIED) ?: false
         if (permissionGranted) permissionDenied = false
 
+        noiseGateConfigStore = NoiseGateConfigStore(applicationContext)
+        audioEngine.setNoiseGateConfig(noiseGateConfigStore.load())
+
         setContent {
             val pitch by audioEngine.pitch.collectAsStateWithLifecycle()
             val status by audioEngine.status.collectAsStateWithLifecycle()
             val signalRms by audioEngine.signalLevel.collectAsStateWithLifecycle()
+            val noiseGateConfig by audioEngine.noiseGateConfig.collectAsStateWithLifecycle()
+            val effectiveThresholdDb by audioEngine.effectiveThresholdDb.collectAsStateWithLifecycle()
+            val gateOpen by audioEngine.gateOpen.collectAsStateWithLifecycle()
             FretLockTheme {
                 TunerScreen(
                     pitch = pitch,
                     status = status,
                     signalRms = signalRms,
+                    noiseGateConfig = noiseGateConfig,
+                    effectiveThresholdDb = effectiveThresholdDb,
+                    gateOpen = gateOpen,
                     permissionGranted = permissionGranted,
                     permissionDenied = permissionDenied,
                     onRequestPermission = ::requestRecordPermission,
                     onOpenSettings = ::openAppSettings,
                     onRetry = ::restartEngine,
+                    onNoiseGateConfigChange = ::updateNoiseGateConfig,
                 )
             }
         }
@@ -109,6 +122,11 @@ class MainActivity : ComponentActivity() {
     private fun restartEngine() {
         stopEngine()
         startEngine()
+    }
+
+    private fun updateNoiseGateConfig(config: NoiseGateConfig) {
+        audioEngine.setNoiseGateConfig(config)
+        noiseGateConfigStore.save(config)
     }
 
     private fun requestRecordPermission() {

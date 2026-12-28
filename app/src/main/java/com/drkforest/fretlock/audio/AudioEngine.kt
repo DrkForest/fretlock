@@ -204,6 +204,37 @@ class AudioEngine internal constructor(
     private val _signalLevel = MutableStateFlow(0f)
     val signalLevel: StateFlow<Float> = _signalLevel.asStateFlow()
 
+    private val initialAutoThresholdDb: Float =
+        requireNotNull(rmsToDbfs(NoiseFloorTracker().openThreshold))
+    @Volatile
+    private var lastAutoThresholdDb: Float = initialAutoThresholdDb
+
+    private val _noiseGateConfig = MutableStateFlow(NoiseGateConfig())
+    val noiseGateConfig: StateFlow<NoiseGateConfig> = _noiseGateConfig.asStateFlow()
+
+    private val _effectiveThresholdDb = MutableStateFlow<Float?>(initialAutoThresholdDb)
+    val effectiveThresholdDb: StateFlow<Float?> = _effectiveThresholdDb.asStateFlow()
+
+    private val _gateOpen = MutableStateFlow(false)
+    val gateOpen: StateFlow<Boolean> = _gateOpen.asStateFlow()
+
+    fun setNoiseGateConfig(config: NoiseGateConfig) {
+        val previous = _noiseGateConfig.value
+        _noiseGateConfig.value = config
+        if (!config.enabled) {
+            _effectiveThresholdDb.value = null
+            _gateOpen.value = true
+            return
+        }
+        _effectiveThresholdDb.value = when (config.mode) {
+            NoiseGateMode.AUTO -> lastAutoThresholdDb
+            NoiseGateMode.MANUAL -> config.manualThresholdDb
+        }
+        if (!previous.enabled || previous.mode != config.mode) {
+            _gateOpen.value = false
+        }
+    }
+
     fun start() {
         synchronized(lock) {
             if (captureJob?.isActive == true) return
@@ -224,6 +255,7 @@ class AudioEngine internal constructor(
         jobToCancel?.cancel()
         _pitch.value = null
         _signalLevel.value = 0f
+        _gateOpen.value = !_noiseGateConfig.value.enabled
         _status.value = AudioEngineStatus.Idle
     }
 
@@ -251,6 +283,7 @@ class AudioEngine internal constructor(
                     if (currentCoroutineContext().isActive) {
                         _pitch.value = null
                         _signalLevel.value = 0f
+                        _gateOpen.value = !_noiseGateConfig.value.enabled
                         _status.value = AudioEngineStatus.PermissionDenied
                     }
                     return
@@ -265,6 +298,7 @@ class AudioEngine internal constructor(
         if (currentCoroutineContext().isActive) {
             _pitch.value = null
             _signalLevel.value = 0f
+            _gateOpen.value = !_noiseGateConfig.value.enabled
             _status.value = AudioEngineStatus.Error(
                 lastError ?: "No supported audio configuration",
             )
@@ -279,11 +313,26 @@ class AudioEngine internal constructor(
             _status.value = AudioEngineStatus.Running(recorder.config)
             val detector = detectorFactory(recorder.config)
             val noiseFloorTracker = NoiseFloorTracker()
+            val manualGate = ManualNoiseGate()
             val pitchStabilizer = PitchStabilizer()
+            val initialGateConfig = _noiseGateConfig.value
+            _gateOpen.value = !initialGateConfig.enabled
+            if (!initialGateConfig.enabled) {
+                _effectiveThresholdDb.value = null
+            } else if (initialGateConfig.mode == NoiseGateMode.MANUAL) {
+                _effectiveThresholdDb.value = initialGateConfig.manualThresholdDb
+            } else {
+                val thresholdDb = rmsToDbfs(noiseFloorTracker.openThreshold)
+                _effectiveThresholdDb.value = thresholdDb
+                if (thresholdDb != null) lastAutoThresholdDb = thresholdDb
+            }
+            var lastGateEnabled = initialGateConfig.enabled
+            var lastGateMode = initialGateConfig.mode
             logAudio(
                 "capture start config=${recorder.config} " +
                     "noiseFloor=${noiseFloorTracker.noiseFloor} " +
-                    "openThreshold=${noiseFloorTracker.openThreshold}",
+                    "openThreshold=${noiseFloorTracker.openThreshold} " +
+                    "gateConfig=$initialGateConfig",
             )
 
             val frame = ShortArray(PitchDetector.BUFFER_SIZE)
@@ -300,15 +349,29 @@ class AudioEngine internal constructor(
                 recorder.config.source != AudioSourceKind.UNPROCESSED
 
             fun logSnapshot() {
+                val gateConfig = _noiseGateConfig.value
+                val openThreshold = when {
+                    !gateConfig.enabled -> null
+                    gateConfig.mode == NoiseGateMode.AUTO -> noiseFloorTracker.openThreshold
+                    else -> dbfsToRms(gateConfig.manualThresholdDb)
+                }
+                val holdThreshold = when {
+                    !gateConfig.enabled -> null
+                    gateConfig.mode == NoiseGateMode.AUTO -> noiseFloorTracker.holdThreshold
+                    else -> dbfsToRms(gateConfig.manualThresholdDb) *
+                        NoiseFloorTracker.HOLD_MULTIPLIER
+                }
                 logAudio(
                     "iter=$iteration readResult=$lastReadResult readMs=$lastReadMs " +
                         "rms=$lastRms pitch=${lastPitch?.frequencyHz ?: "null"} " +
                         "pitchFlow=${_pitch.value?.frequencyHz ?: "null"} " +
                         "statusFlow=${_status.value} signalFlow=${_signalLevel.value} " +
                         "noiseFloor=${noiseFloorTracker.noiseFloor} " +
-                        "openThreshold=${noiseFloorTracker.openThreshold} " +
-                        "holdThreshold=${noiseFloorTracker.holdThreshold} " +
-                        "gateOpen=${noiseFloorTracker.gateOpen}",
+                        "openThreshold=${openThreshold ?: "off"} " +
+                        "holdThreshold=${holdThreshold ?: "off"} " +
+                        "gateEnabled=${gateConfig.enabled} gateMode=${gateConfig.mode} " +
+                        "effectiveThresholdDb=${_effectiveThresholdDb.value ?: "off"} " +
+                        "gateOpen=${_gateOpen.value}",
                 )
             }
 
@@ -323,6 +386,7 @@ class AudioEngine internal constructor(
                     logSnapshot()
                     _pitch.value = null
                     _signalLevel.value = 0f
+                    _gateOpen.value = !_noiseGateConfig.value.enabled
                     if (currentCoroutineContext().isActive) {
                         _status.value = AudioEngineStatus.Error("AudioRecord read failed: $count")
                     }
@@ -339,7 +403,32 @@ class AudioEngine internal constructor(
                     val rms = calculateSignalRms(frame)
                     _signalLevel.value = rms.toFloat()
                     lastRms = rms
-                    val gateOpen = noiseFloorTracker.update(rms.toFloat())
+                    val gateConfig = _noiseGateConfig.value
+                    if (gateConfig.enabled != lastGateEnabled || gateConfig.mode != lastGateMode) {
+                        noiseFloorTracker.resetGate()
+                        manualGate.reset()
+                        lastGateEnabled = gateConfig.enabled
+                        lastGateMode = gateConfig.mode
+                    }
+                    val gateOpen = when {
+                        !gateConfig.enabled -> {
+                            _effectiveThresholdDb.value = null
+                            true
+                        }
+                        gateConfig.mode == NoiseGateMode.AUTO -> {
+                            val open = noiseFloorTracker.update(rms.toFloat())
+                            val thresholdDb = rmsToDbfs(noiseFloorTracker.openThreshold)
+                            _effectiveThresholdDb.value = thresholdDb
+                            if (thresholdDb != null) lastAutoThresholdDb = thresholdDb
+                            open
+                        }
+                        else -> {
+                            val open = manualGate.update(rms.toFloat(), gateConfig.manualThresholdDb)
+                            _effectiveThresholdDb.value = gateConfig.manualThresholdDb
+                            open
+                        }
+                    }
+                    _gateOpen.value = gateOpen
 
                     if (!unprocessedProbeDone) {
                         probeFrames++
@@ -356,7 +445,9 @@ class AudioEngine internal constructor(
                                         "expectedRms=$UNPROCESSED_RMS_THRESHOLD " +
                                         "noiseFloor=${noiseFloorTracker.noiseFloor} " +
                                         "openThreshold=${noiseFloorTracker.openThreshold} " +
-                                        "gateOpen=${noiseFloorTracker.gateOpen} " +
+                                        "gateEnabled=${_noiseGateConfig.value.enabled} " +
+                                        "gateMode=${_noiseGateConfig.value.mode} " +
+                                        "gateOpen=${_gateOpen.value} " +
                                         "fallbackTo=MIC",
                                 )
                                 _pitch.value = null
@@ -391,6 +482,7 @@ class AudioEngine internal constructor(
             if (currentCoroutineContext().isActive) {
                 _pitch.value = null
                 _signalLevel.value = 0f
+                _gateOpen.value = !_noiseGateConfig.value.enabled
                 _status.value = AudioEngineStatus.PermissionDenied
             }
             return CaptureOutcome.Terminated
@@ -398,6 +490,7 @@ class AudioEngine internal constructor(
             if (currentCoroutineContext().isActive) {
                 _pitch.value = null
                 _signalLevel.value = 0f
+                _gateOpen.value = !_noiseGateConfig.value.enabled
                 _status.value = AudioEngineStatus.Error(e.message ?: "Audio capture failed")
             }
             return CaptureOutcome.Terminated
