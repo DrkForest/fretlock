@@ -6,7 +6,9 @@ Offline chromatic tuner for Android built with pure Kotlin DSP and Jetpack Compo
 ![Jetpack Compose](https://img.shields.io/badge/Jetpack_Compose-Material_3-4285F4?style=flat-square&logo=jetpackcompose)
 ![minSdk](https://img.shields.io/badge/minSdk-26-3DDC84?style=flat-square&logo=android)
 
-<img src="docs/fretlock-test.jpg" alt="FretLock tuner screen on Moto Edge 50 Neo" width="340">
+<p align="center">
+  <img src="docs/fretlock-test.jpg" alt="FretLock tuner screen on Moto Edge 50 Neo" width="320" style="border-radius: 16px; border: 1px solid #30363d;">
+</p>
 
 ## Quick start
 
